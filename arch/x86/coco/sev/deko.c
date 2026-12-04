@@ -2570,6 +2570,117 @@ struct deko_shared_buf {
 	struct deko_page_fault_frame page_fault;
 };
 
+/* Built-in, permanent storage: never return an upper-window target to Linux.
+ * Metadata is separate from the ABI pages. Even a partial allocation is kept
+ * for the next attempt; allocation and list operations serialize under a
+ * sleeping mutex, never a spinlock. Only the owning proxy checks a pair in.
+ */
+struct deko_proxy_buffers {
+	struct list_head link;
+	struct task_struct *owner;
+	struct deko_shared_buf *control;
+	void *payload;
+	struct deko_ring_poller *poller;
+};
+
+static DEFINE_MUTEX(deko_proxy_buffers_lock);
+static LIST_HEAD(deko_proxy_buffers_free);
+static LIST_HEAD(deko_proxy_buffers_active);
+static LIST_HEAD(deko_proxy_buffers_retained);
+static struct deko_proxy_buffers *deko_proxy_buffers_partial;
+static unsigned long deko_proxy_buffers_total;
+static unsigned long deko_proxy_buffers_available;
+static unsigned long deko_proxy_buffers_quarantined;
+
+static struct deko_proxy_buffers *deko_proxy_buffers_get(void)
+{
+	struct deko_proxy_buffers *pair;
+
+	mutex_lock(&deko_proxy_buffers_lock);
+	if (!list_empty(&deko_proxy_buffers_free)) {
+		pair = list_first_entry(&deko_proxy_buffers_free,
+					struct deko_proxy_buffers, link);
+		list_del(&pair->link);
+		deko_proxy_buffers_available--;
+	} else {
+		if (!deko_proxy_buffers_partial)
+			deko_proxy_buffers_partial = kzalloc(sizeof(*pair), GFP_KERNEL);
+		pair = deko_proxy_buffers_partial;
+		if (!pair)
+			goto fail;
+		if (!pair->control)
+			pair->control = vzalloc(PAGE_SIZE);
+		if (!pair->control)
+			goto fail;
+		if (!pair->payload)
+			pair->payload = kzalloc(DEKO_DEFAULT_SHARED_BUF_SIZE, GFP_KERNEL);
+		if (!pair->payload)
+			goto fail;
+		deko_proxy_buffers_partial = NULL;
+		deko_proxy_buffers_total++;
+	}
+	pair->owner = current;
+	pair->control->buf = pair->payload;
+	list_add(&pair->link, &deko_proxy_buffers_active);
+	mutex_unlock(&deko_proxy_buffers_lock);
+	return pair;
+fail:
+	mutex_unlock(&deko_proxy_buffers_lock);
+	return NULL;
+}
+
+/* do_exit can bypass the proxy epilogue (e.g. fatal service/exec failure).
+ * Only current can retire its lease; no borrowed reference escapes to others.
+ */
+static struct deko_proxy_buffers *deko_proxy_buffers_current(void)
+{
+	struct deko_proxy_buffers *pair, *found = NULL;
+
+	mutex_lock(&deko_proxy_buffers_lock);
+	list_for_each_entry(pair, &deko_proxy_buffers_active, link) {
+		if (pair->owner == current) {
+			found = pair;
+			break;
+		}
+	}
+	mutex_unlock(&deko_proxy_buffers_lock);
+	return found;
+}
+
+/* Caller has joined the poller/MSI callbacks and will never resume service.
+ * An unacknowledged monitor exit retains its pair, untouched, until reboot.
+ */
+static void deko_proxy_buffers_put(struct deko_proxy_buffers *pair, bool acked)
+{
+	unsigned long total, available, quarantined;
+
+	if (!pair)
+		return;
+	if (acked) {
+		memzero_explicit(pair->control, PAGE_SIZE);
+		/* Includes the MSI trailer at 0xa20 and stamps at 0x2000+. */
+		memzero_explicit(pair->payload, DEKO_DEFAULT_SHARED_BUF_SIZE);
+	}
+	mutex_lock(&deko_proxy_buffers_lock);
+	list_del(&pair->link);
+	pair->owner = NULL;
+	if (acked) {
+		list_add(&pair->link, &deko_proxy_buffers_free);
+		deko_proxy_buffers_available++;
+	} else {
+		list_add(&pair->link, &deko_proxy_buffers_retained);
+		deko_proxy_buffers_quarantined++;
+	}
+	total = deko_proxy_buffers_total;
+	available = deko_proxy_buffers_available;
+	quarantined = deko_proxy_buffers_quarantined;
+	mutex_unlock(&deko_proxy_buffers_lock);
+	pr_info("PBCACHE pid=%d total=%lu free=%lu quarantined=%lu acked=%u\n",
+		current->pid, total, available, quarantined, acked);
+}
+
+static void deko_syscall_ring_poller_stop(struct deko_ring_poller *poller);
+
 struct deko_ring_poller {
 	struct deko_shared_buf *buf;
 	struct deko_syscall_ring *ring;
@@ -4252,12 +4363,18 @@ static void deko_retain_unacked_mm(struct mm_struct *mm)
 
 void deko_task_exit(void)
 {
+	struct deko_proxy_buffers *pair = deko_proxy_buffers_current();
 	int ret;
+
+	if (pair) {
+		deko_syscall_ring_poller_stop(pair->poller);
+		pair->poller = NULL;
+	}
 
 	deko_futex_forget_current();
 	deko_drop_held_signal(current->pid);
 	if (!deko_exit_report || !current->is_monitored)
-		return;
+		goto out_buffers;
 
 	/*
 	 * Every task death reaches do_exit() while current->mm is still live.
@@ -4274,6 +4391,8 @@ void deko_task_exit(void)
 		deko_retain_unacked_mm(current->mm);
 	}
 	deko_turn_finish(current->mm, ret == 0);
+out_buffers:
+	deko_proxy_buffers_put(pair, !current->is_monitored);
 }
 EXPORT_SYMBOL_GPL(deko_task_exit);
 
@@ -7856,6 +7975,7 @@ void deko_proxy_loop(struct callback_head *work)
 	u64 launch_identity = ((u64)(u32)current->tgid << 32) |
 			      (u32)current->pid;
 	struct deko_shared_buf *buf = NULL;
+	struct deko_proxy_buffers *pair = NULL;
 	unsigned long alias_addr = 0;
 	struct deko_alias_backing *alias_backing = NULL;
 	struct mm_struct *svc_mm = NULL;
@@ -7984,21 +8104,15 @@ void deko_proxy_loop(struct callback_head *work)
 	 * complete control structure in one dedicated vmalloc page instead.
 	 */
 	BUILD_BUG_ON(sizeof(*buf) > PAGE_SIZE);
-	buf = vzalloc(PAGE_SIZE);
-	if (!buf) {
+	pair = deko_proxy_buffers_get();
+	if (!pair) {
 		pr_err("Failed to allocate shared buffer for task %d\n",
 		       current->pid);
 		errno = -ENOMEM;
 		goto err_alias;
 	}
 
-	buf->buf = kzalloc(DEKO_DEFAULT_SHARED_BUF_SIZE, GFP_KERNEL);
-	if (!buf->buf) {
-		pr_err("Failed to allocate shared buffer for task %d\n",
-		       current->pid);
-		errno = -ENOMEM;
-		goto err_inner_buf;
-	}
+	buf = pair->control;
 	deko_syscall_ring_init((struct deko_syscall_ring *)buf->buf);
 
 	buf->alias_buf = (void *)alias_addr;
@@ -8151,7 +8265,8 @@ void deko_proxy_loop(struct callback_head *work)
 			&call, buf, &normal_exit, &exit_code, poller,
 			&pin_transition);
 		if (!errno && !normal_exit && start_poller_after_service) {
-			errno = deko_syscall_ring_poller_start(&poller, buf);
+			errno = deko_syscall_ring_poller_start(&pair->poller, buf);
+			poller = pair->poller;
 			if (unlikely(errno < 0)) {
 				pr_warn_ratelimited("Failed to lazily start Deko syscall ring poller pid=%d err=%d; retaining synchronous owner service\n",
 						    current->pid, errno);
@@ -8227,13 +8342,9 @@ err_loop:
 		       alias_addr);
 
 	deko_syscall_ring_poller_stop(poller);
+	pair->poller = NULL;
 
-	if (buf)
-		kfree(buf->buf);
-
-err_inner_buf:
 err_alias:
-	vfree(buf);
 
 	/*
 	 * An abnormal exit can leave the protected translation tree read-only to
@@ -8284,6 +8395,8 @@ err_pin:
 		deko_turn_finish(binding_mm, !current->is_monitored);
 	mmdrop(binding_mm);
 
+	/* Callbacks are joined; the pair is quarantined unless the exit was acked. */
+	deko_proxy_buffers_put(pair, !current->is_monitored);
 	if (normal_exit)
 		do_exit((exit_code & 0xff) << 8);
 	/*
