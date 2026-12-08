@@ -47,6 +47,11 @@ enum deko_new_app_type {
 #define DEKO_PROTOCOL_NEGOTIATE_REQ_VERSION_V1 1
 #define DEKO_PAGE_FAULT_REQ_VERSION_V1 1
 #define DEKO_PAGE_FAULT_RESP_VERSION_V1 1
+#define DEKO_PF_REQ_F_FAULT_AROUND (1u << 0)
+#define DEKO_PF_REQ_FAULT_AROUND_PAGES_SHIFT 1
+#define DEKO_PF_REQ_FAULT_AROUND_PAGES_MASK \
+	(0x3fu << DEKO_PF_REQ_FAULT_AROUND_PAGES_SHIFT)
+#define DEKO_PF_FAULT_AROUND_MAX_PAGES 32UL
 #define DEKO_ASPACE_OP_REQ_VERSION_V1 1
 #define DEKO_EXEC_RANGE_READY_REQ_VERSION_V1 1
 #define DEKO_EXEC_RANGE_UNLIFT_REQ_VERSION_V1 1
@@ -138,6 +143,7 @@ enum deko_page_fault_resolve_flags {
 	DEKO_PF_RESOLVE_F_PRIVATE_CANDIDATE = 1u << 2,
 	DEKO_PF_RESOLVE_F_FILE_BACKED = 1u << 3,
 	DEKO_PF_RESOLVE_F_DATA_PINNED = 1u << 4,
+	DEKO_PF_RESOLVE_F_FAULT_AROUND = 1u << 5,
 };
 
 enum deko_aspace_op {
@@ -184,6 +190,13 @@ struct deko_new_app_req {
 	__u64 exec_span_size;
 	__u32 exec_span_pml4_index;
 	__u32 reserved;
+	/*
+	 * Thread registration (FORK_CREATE of a same-mm child): the child's
+	 * VMPL1/VMPL2 transport alias, built by the creator inside its clone
+	 * window while VMPL0 keeps the shared translation tree open.  Zero for
+	 * every other report.
+	 */
+	__u64 transport_alias;
 } __attribute__((aligned(8)));
 
 #define DEKO_NEW_APP_REQ_SIZE_V3 \
@@ -213,10 +226,15 @@ static inline bool deko_range_overlaps_exec_span(unsigned long span_base,
 struct deko_launch_app_req {
 	struct pt_regs regs;
 	u32 launch_type;
-	u32 _reserved;
+	/* A signal dequeued for this thread (0: none): public siginfo fields. */
+	u32 sig_signo;
 	u64 fs_base;
 	u64 user_gs_base;
 	u64 kernel_gs_base;
+	u32 sig_code;
+	u32 sig_pid;
+	u32 sig_uid;
+	u32 sig_reserved;
 } __attribute__((aligned(8)));
 
 struct deko_protocol_negotiate_req {
@@ -318,6 +336,39 @@ struct deko_load_policy_req {
 	u64 blob_len;
 } __attribute__((aligned(8)));
 
+#define DEKO_BENCH_PROBE_WIRE_EVENTS 96
+
+struct svsm_deko_bench_probe_wire_event {
+	u32 vcpu_id;
+	u16 stage_id;
+	u16 flags;
+	u64 seq;
+	u64 tsc;
+	u64 tsc_end;
+};
+
+struct svsm_deko_bench_probe_control {
+	u16 version;
+	u16 op;
+	u32 req_size;
+	u32 vcpu_id;
+	u32 flags;
+	u64 syscall_nr;
+	u64 cursor;
+	u64 next_cursor;
+	u32 count;
+	u32 done;
+	u64 spans;
+	u64 drops;
+	u64 calibration_iterations;
+	u64 probe_pair_mean_cycles;
+	u64 probe_pair_stddev_milli_cycles;
+	u64 probe_pair_min_cycles;
+	u64 probe_pair_max_cycles;
+	struct svsm_deko_bench_probe_wire_event
+		events[DEKO_BENCH_PROBE_WIRE_EVENTS];
+} __attribute__((aligned(8)));
+
 struct es_fault_info {
 	unsigned long vector;
 	unsigned long error_code;
@@ -370,6 +421,11 @@ extern enum es_result svsm_deko_new_app_req(struct task_struct *tas, u64 ns_id,
 					    unsigned long *token_low,
 					    unsigned long *token_high,
 					    enum deko_new_app_type ty);
+extern enum es_result svsm_deko_new_thread_req(struct task_struct *child,
+					       u64 ns_id,
+					       unsigned long transport_alias,
+					       unsigned long *token_low,
+					       unsigned long *token_high);
 extern int deko_prefault_private_exec_vmas(struct mm_struct *mm,
 					   const char *reason);
 extern int deko_unlift_exec_user_range(struct mm_struct *mm,
@@ -400,6 +456,7 @@ extern enum es_result svsm_handle_trampoline_setup(u64 sysenter_addr);
 
 extern int svsm_prepare_vmpl1_current_mm(struct mm_struct *mm);
 extern int svsm_deko_load_policy(u32 domain_id, const void *buf, u64 len);
+extern int svsm_deko_bench_probes(void *req, u64 len);
 extern int deko_domain_bind(u64 mnt_ns_id, u32 domain_id);
 extern int deko_domain_lookup(u64 mnt_ns_id, u32 *domain_id);
 extern int deko_domain_unbind(u64 mnt_ns_id, u32 domain_id);
@@ -673,6 +730,7 @@ struct svsm_ca {
 #define SVSM_ERR_INVALID_REQUEST 0x80000006
 #define SVSM_ERR_BUSY 0x80000007
 #define SVSM_ERR_PERMISSION_DENIED 0x80000008
+#define SVSM_ERR_VCPU_IN_USE 0x80001003
 #define SVSM_PVALIDATE_FAIL_SIZEMISMATCH 0x80001006
 
 #define DEKO_TIMER_SERVICE 0x70000001
@@ -754,14 +812,26 @@ struct svsm_call {
 	u64 r9_out;
 };
 
+struct deko_alias_backing;
+
 struct deko_task_work {
 	struct callback_head work;
 	u32 launch_type;
+	/*
+	 * A thread child adopts the transport alias its creator built in the
+	 * clone window (the shared tree is frozen by the time the child runs).
+	 */
+	unsigned long alias_addr;
+	struct deko_alias_backing *alias_backing;
+	struct mm_struct *svc_mm;
 };
 
 extern struct svsm_ca *svsm_get_caa(void);
 extern u64 svsm_get_caa_pa(void);
 extern int svsm_perform_call_protocol(struct svsm_call *call);
+bool svsm_deko_call_busy(int ret, const struct svsm_call *call);
+int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
+			   u64 started_ns);
 extern int svsm_perform_msr_protocol(struct svsm_call *call);
 extern void deko_proxy_loop(struct callback_head *work);
 extern phys_addr_t get_anything_pa(void *vaddr);
@@ -771,6 +841,8 @@ extern phys_addr_t get_anything_pa(void *vaddr);
 #define SVSM_CORE_PVALIDATE 1
 #define SVSM_CORE_CREATE_VCPU 2
 #define SVSM_CORE_DELETE_VCPU 3
+#define SVSM_CORE_QUERY_DELETED_VCPU 7
+#define SVSM_TERMINAL_DELETE_MARKER 0x44454b4f44454144ULL
 
 #define SVSM_ATTEST_CALL(x) ((1ULL << 32) | (x))
 #define SVSM_ATTEST_SERVICES 0
@@ -794,6 +866,19 @@ extern phys_addr_t get_anything_pa(void *vaddr);
 #define SVSM_EXTEND_ASPACE_OP 12
 #define SVSM_EXTEND_EXEC_RANGE_READY 13
 #define SVSM_EXTEND_EXEC_RANGE_UNLIFT 14
+#define SVSM_EXTEND_BENCH_PROBES 15
+/*
+ * Donate one 2 MiB chunk to the Deko monitor heap: RCX = GPA of a page with
+ * 512 PFNs, RDX = chunk GPA, R8 = 512.  Out: RCX = 1 once VMPL0 may own the
+ * chunk (never reuse it), RDX = usable donated regions, R8 = still low.
+ */
+#define SVSM_EXTEND_HEAP_DONATE 19
+/*
+ * VMPL0 sets this byte of the calling area (svsm_ca.rsvd1[1], offset 3) on
+ * every serviced call while it wants another heap chunk.
+ */
+#define DEKO_CAA_HEAP_LOW_RSVD_IDX 1
+void deko_heap_donate_policy_loaded(void);
 
 #ifdef CONFIG_AMD_MEM_ENCRYPT
 
