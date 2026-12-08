@@ -110,7 +110,7 @@ early_param("deko_launch_busy_timeout_ms", deko_launch_busy_timeout_setup);
 int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
 			   u64 started_ns)
 {
-	u64 budget_ns = call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP) ?
+	u64 budget_ns = call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2) ?
         (u64)deko_launch_busy_timeout_ms * NSEC_PER_MSEC : 5ULL * NSEC_PER_SEC;
     u64 elapsed_ns = ktime_get_mono_fast_ns() - started_ns;
 	unsigned long us = min(attempt, 1000UL);

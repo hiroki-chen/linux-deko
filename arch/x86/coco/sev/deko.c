@@ -24,6 +24,8 @@
 #include <linux/sched/coredump.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/wake_q.h>
+#include <linux/timer.h>
 
 /* VMPL0: this thread was retired by its context's warm reset (p20, S3). */
 #define SVSM_ERR_DEKO_RETIRED 0x80000009
@@ -179,6 +181,373 @@ static void deko_dequeue_signal_for_engine(void)
 #include <asm/current.h>
 #include <asm/fsgsbase.h>
 #include <uapi/linux/sched.h>
+
+/*
+ * One queue per real protected mm, published before the first shared-mm
+ * child wakes. The lock protects selection, drain ownership and wait state.
+ * It never nests inside the CAA lock or spans Linux service or migration.
+ */
+enum deko_turn_state {
+	DEKO_TURN_SELECTED,
+	DEKO_TURN_IN_CALL,
+	DEKO_TURN_DRAIN,
+};
+
+struct deko_turn_queue {
+	spinlock_t lock;
+	struct list_head waiters;
+	struct timer_list stall_timer;
+	struct task_struct *owner;
+	enum deko_turn_state state;
+	u64 sequence;
+	u64 progress_ns;
+	bool stalled;
+};
+
+struct deko_turn_waiter {
+	struct list_head link;
+	struct task_struct *task;
+	u64 refused_at;
+	bool refused;
+};
+
+static unsigned int deko_sibling_stall_timeout_ms __ro_after_init = 5000;
+
+static int __init deko_sibling_stall_timeout_setup(char *str)
+{
+	unsigned int value;
+
+	if (!str || kstrtouint(str, 0, &value) || value < 5000 || value > 120000)
+		return -EINVAL;
+	deko_sibling_stall_timeout_ms = value;
+	return 0;
+}
+early_param("deko_sibling_stall_timeout_ms", deko_sibling_stall_timeout_setup);
+
+static struct deko_turn_queue *deko_turns(struct mm_struct *mm)
+{
+	return smp_load_acquire(&mm->context.deko_turns);
+}
+
+/* One timer for the group, regardless of backlog length. Only the
+ * current head is woken to confirm an expired deadline under the lock.
+ */
+static u64 deko_turn_budget_ns(void)
+{
+	return (u64)deko_sibling_stall_timeout_ms * NSEC_PER_MSEC;
+}
+
+static void deko_turn_arm_stall(struct deko_turn_queue *queue, u64 remaining_ns)
+{
+	mod_timer(&queue->stall_timer, jiffies +
+		  max_t(unsigned long, 1, nsecs_to_jiffies(remaining_ns)));
+}
+
+static void deko_turn_stall_timer(struct timer_list *timer)
+{
+	struct deko_turn_queue *queue = timer_container_of(queue, timer, stall_timer);
+	DEFINE_WAKE_Q(wake);
+
+	spin_lock_bh(&queue->lock);
+	if (!queue->stalled && !list_empty(&queue->waiters)) {
+		u64 elapsed_ns = ktime_get_ns() - queue->progress_ns;
+
+		if (elapsed_ns >= deko_turn_budget_ns()) {
+			struct deko_turn_waiter *head;
+
+			head = list_first_entry(&queue->waiters, struct deko_turn_waiter, link);
+			wake_q_add(&wake, head->task);
+		} else {
+			deko_turn_arm_stall(queue, deko_turn_budget_ns() - elapsed_ns);
+		}
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+}
+
+void deko_turn_stop(struct deko_turn_queue *queue)
+{
+	if (queue)
+		timer_shutdown_sync(&queue->stall_timer);
+}
+
+void deko_turn_destroy(struct deko_turn_queue *queue)
+{
+	kfree(queue);
+}
+
+struct deko_turn_queue *deko_turn_prepare_clone(u64 clone_flags)
+{
+	struct deko_turn_queue *queue;
+
+	if (!current->is_monitored || !(clone_flags & CLONE_VM))
+		return NULL;
+	/* Direct shared-mm monitor registration requires the same TGID. */
+	if (!(clone_flags & CLONE_THREAD))
+		return ERR_PTR(-EINVAL);
+	if (deko_turns(current->mm))
+		return NULL;
+	queue = kzalloc(sizeof(*queue), GFP_KERNEL);
+	if (!queue)
+		return ERR_PTR(-ENOMEM);
+	spin_lock_init(&queue->lock);
+	INIT_LIST_HEAD(&queue->waiters);
+	return queue;
+}
+
+void deko_turn_publish_clone(struct deko_turn_queue *queue)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (!queue)
+		return;
+
+	/* The first CLONE_THREAD is serviced in the creator's open window. */
+	timer_setup(&queue->stall_timer, deko_turn_stall_timer, 0);
+	queue->owner = current;
+	queue->state = DEKO_TURN_DRAIN;
+	queue->progress_ns = ktime_get_ns();
+	trace_deko_turn_drain_open(mm->context.ctx_id, current->pid,
+				   current->pid, 0, 0);
+	smp_store_release(&mm->context.deko_turns, queue);
+}
+
+static void deko_turn_grant(struct mm_struct *mm, struct deko_turn_queue *queue,
+			    struct wake_q_head *wake)
+{
+	struct deko_turn_waiter *head;
+
+	lockdep_assert_held(&queue->lock);
+	if (queue->owner || queue->stalled || list_empty(&queue->waiters))
+		return;
+
+	head = list_first_entry(&queue->waiters, struct deko_turn_waiter, link);
+	if (head->refused && head->refused_at == queue->sequence)
+		return;
+
+	list_del_init(&head->link);
+	queue->owner = head->task;
+	queue->state = DEKO_TURN_SELECTED;
+	trace_deko_turn_grant(mm->context.ctx_id, head->task->pid,
+			      head->task->pid, queue->sequence, 0);
+	if (head->task != current)
+		wake_q_add(wake, head->task);
+	if (!list_empty(&queue->waiters) && !timer_pending(&queue->stall_timer))
+		deko_turn_arm_stall(queue, 0);
+}
+
+static int deko_turn_enter(struct mm_struct *mm, bool refused, u64 *sequence,
+			   u32 *flags)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+	struct deko_turn_waiter waiter = {
+		.link = LIST_HEAD_INIT(waiter.link),
+		.task = current,
+		.refused = refused,
+		.refused_at = *sequence,
+	};
+	const u64 budget_ns = deko_turn_budget_ns();
+	u64 mm_id = mm->context.ctx_id;
+	DEFINE_WAKE_Q(wake);
+	int ret = 0;
+
+	*flags = 0;
+	if (!queue)
+		return refused ? -EPROTO : 0;
+
+	spin_lock_bh(&queue->lock);
+	if (refused) {
+		/* This attempt produced no progress. Keep the head's precedence
+		 * and require an eligible event newer than the launch snapshot.
+		 */
+		queue->owner = NULL;
+	}
+	if (queue->owner != current) {
+		bool first = list_empty(&queue->waiters);
+
+		if (first)
+			queue->progress_ns = ktime_get_ns();
+		if (refused)
+			list_add(&waiter.link, &queue->waiters);
+		else
+			list_add_tail(&waiter.link, &queue->waiters);
+		trace_deko_turn_enqueue(mm_id, current->pid,
+					queue->owner ? queue->owner->pid : 0,
+					queue->sequence, 0);
+		deko_turn_grant(mm, queue, &wake);
+		if (first && queue->owner != current && !queue->stalled)
+			deko_turn_arm_stall(queue, budget_ns);
+	}
+
+	while (queue->owner != current) {
+		pid_t owner = queue->owner ? queue->owner->pid : 0;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		if (queue->stalled) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		if (queue->waiters.next == &waiter.link) {
+			u64 elapsed_ns = ktime_get_ns() - queue->progress_ns;
+
+			if (elapsed_ns >= budget_ns) {
+				trace_deko_turn_stall(mm_id, current->pid, owner,
+						      queue->sequence, elapsed_ns);
+				pr_err("sibling stall mm_id=%llu head=%d owner=%d state=%u peer_refusal=%d elapsed_ms=%llu\n",
+				       mm_id, current->pid, owner, queue->state,
+				       waiter.refused, div_u64(elapsed_ns, NSEC_PER_MSEC));
+				queue->stalled = true;
+				ret = -ETIMEDOUT;
+				break;
+			}
+			/* A wake can race with head cancellation or new progress. */
+			deko_turn_arm_stall(queue, budget_ns - elapsed_ns);
+		}
+
+		trace_deko_turn_park(mm_id, current->pid, owner, queue->sequence, 0);
+		set_current_state(TASK_KILLABLE);
+		spin_unlock_bh(&queue->lock);
+		wake_up_q(&wake);
+		wake_q_init(&wake);
+		schedule();
+		spin_lock_bh(&queue->lock);
+	}
+
+	if (ret) {
+		bool was_head = queue->waiters.next == &waiter.link;
+
+		list_del_init(&waiter.link);
+		trace_deko_turn_cancel(mm_id, current->pid,
+					queue->owner ? queue->owner->pid : 0,
+					queue->sequence, 0);
+		deko_turn_grant(mm, queue, &wake);
+		/* A deadline wake may have raced with this cancellation. */
+		if (was_head && !list_empty(&queue->waiters)) {
+			struct deko_turn_waiter *next;
+
+			next = list_first_entry(&queue->waiters, struct deko_turn_waiter, link);
+			if (queue->stalled)
+				wake_q_add(&wake, next->task);
+			else if (!timer_pending(&queue->stall_timer))
+				deko_turn_arm_stall(queue, 0);
+		}
+	} else {
+		*sequence = queue->sequence;
+		*flags = DEKO_LAUNCH_TRACK_TURN;
+		if (queue->state == DEKO_TURN_DRAIN && !list_empty(&queue->waiters))
+			*flags |= DEKO_LAUNCH_YIELD_AFTER_DRAIN;
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+	return ret;
+}
+
+static void deko_turn_begin_call(struct mm_struct *mm)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	if (queue->state == DEKO_TURN_SELECTED)
+		queue->state = DEKO_TURN_IN_CALL;
+	spin_unlock_bh(&queue->lock);
+}
+
+/* Called after the real VMPL1 return and data pin acknowledgement. A timer
+ * keeps the selection until its lifecycle tail finishes.
+ */
+static void deko_turn_round(struct mm_struct *mm, bool drain, bool timer)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+	DEFINE_WAKE_Q(wake);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	queue->progress_ns = ktime_get_ns();
+	if (drain && queue->state != DEKO_TURN_DRAIN) {
+		queue->state = DEKO_TURN_DRAIN;
+		trace_deko_turn_drain_open(mm->context.ctx_id, current->pid,
+					   current->pid, queue->sequence, 0);
+	}
+	if (!drain && !timer) {
+		if (queue->state == DEKO_TURN_DRAIN)
+			trace_deko_turn_drain_finish(mm->context.ctx_id, current->pid,
+						     current->pid, queue->sequence, 0);
+		queue->owner = NULL;
+		queue->sequence++;
+		deko_turn_grant(mm, queue, &wake);
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+}
+
+/* End a timer turn, or publish an acknowledged exit after alias cleanup. */
+static void deko_turn_finish(struct mm_struct *mm, bool exiting, bool settled)
+{
+	struct deko_turn_queue *queue = mm ? deko_turns(mm) : NULL;
+	DEFINE_WAKE_Q(wake);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	if (queue->owner == current) {
+		if (queue->state == DEKO_TURN_DRAIN && settled)
+			trace_deko_turn_drain_finish(mm->context.ctx_id, current->pid,
+						     current->pid, queue->sequence, 0);
+		queue->owner = NULL;
+		if (!settled) {
+			queue->stalled = true;
+			if (!list_empty(&queue->waiters)) {
+				struct deko_turn_waiter *head;
+
+				head = list_first_entry(&queue->waiters, struct deko_turn_waiter, link);
+				wake_q_add(&wake, head->task);
+			}
+		}
+	}
+	if (settled) {
+		queue->sequence++;
+		if (exiting)
+			queue->progress_ns = ktime_get_ns();
+		deko_turn_grant(mm, queue, &wake);
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+}
+
+static void deko_turn_cancel_selection(struct mm_struct *mm)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+	DEFINE_WAKE_Q(wake);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	if (queue->owner == current && queue->state == DEKO_TURN_SELECTED) {
+		queue->owner = NULL;
+		trace_deko_turn_cancel(mm->context.ctx_id, current->pid, 0,
+					queue->sequence, 0);
+		deko_turn_grant(mm, queue, &wake);
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+}
+
+static void deko_turn_service_progress(struct mm_struct *mm)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	queue->progress_ns = ktime_get_ns();
+	spin_unlock_bh(&queue->lock);
+}
 
 extern char __per_cpu_start[];
 
@@ -464,6 +833,7 @@ __setup("deko_ring_poller_affinity=", deko_ring_poller_affinity_setup);
 struct deko_launch_app_call_args {
 	const struct pt_regs *regs;
 	u32 launch_type;
+	u32 launch_flags;
 	u64 migration_version;
 };
 
@@ -662,7 +1032,7 @@ static int deko_svsm_call_locked(struct svsm_call *call,
 	for (;;) {
 		ret = deko_svsm_call_once(call, prepare, arg);
 		if (!svsm_deko_call_busy(ret, call) ||
-		    call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP))
+		    call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2))
 			return ret;
 		ret = svsm_deko_busy_backoff(call, ++attempt, started_ns);
 		if (ret)
@@ -3745,6 +4115,7 @@ void deko_task_exit(void)
 		/* The last report this task makes: keep its mm out of Linux's hands. */
 		deko_retain_unacked_mm(current->mm);
 	}
+	deko_turn_finish(current->mm, true, ret == 0);
 }
 EXPORT_SYMBOL_GPL(deko_task_exit);
 
@@ -5451,6 +5822,8 @@ deko_notify_monitor_migration(unsigned int old_cpu,
 
 	ret = deko_svsm_call_locked(&call, deko_prepare_monitor_migration_call,
 				    &args);
+	if (ret < 0 && call.rax_out == SVSM_ERR_DEKO_RETIRED)
+		return -ESRCH;
 	if (unlikely(ret < 0)) {
 		pr_warn("Failed to notify monitor for task migration (tid=%d, tgid=%d, old_cpu=%u, new_cpu=%u, err=%d)\n",
 			current->pid, current->tgid, old_cpu, args.current_cpu,
@@ -5501,6 +5874,7 @@ static int deko_prepare_launch_app_call(struct svsm_call *call,
 	memset(req, 0, sizeof(*req));
 	memcpy(&req->regs, launch->regs, sizeof(*launch->regs));
 	req->launch_type = launch->launch_type;
+	req->launch_flags = launch->launch_flags;
 	req->fs_base = x86_fsbase_read_task(current);
 	req->user_gs_base = x86_gsbase_read_task(current);
 	req->kernel_gs_base = (u64)(cpu_kernelmode_gs_base(current_cpu) +
@@ -5655,7 +6029,7 @@ deko_check_and_handle_migration(struct svsm_call *call,
 	 */
 	if (!migration->pending && !READ_ONCE(checkpoint->valid)) {
 		migration->committed_owner_cpu = current_cpu;
-		call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
+		call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2);
 		return 0;
 	}
 
@@ -5680,7 +6054,7 @@ deko_check_and_handle_migration(struct svsm_call *call,
 	if (migration->pending || current_cpu != migration->committed_owner_cpu)
 		deko_restore_local_handoff_state(&snapshot);
 
-	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
+	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2);
 
 	if (migration->pending && current_cpu == migration->staged_target_cpu)
 		return 0;
@@ -5688,6 +6062,8 @@ deko_check_and_handle_migration(struct svsm_call *call,
 	ret = deko_notify_monitor_migration(migration->committed_owner_cpu,
 					    &snapshot, &current_cpu,
 					    &migration->staged_generation);
+	if (ret == -ESRCH)
+		call->rax_out = SVSM_ERR_DEKO_RETIRED;
 	if (unlikely(ret < 0))
 		return ret;
 
@@ -7114,13 +7490,14 @@ deko_track_page_fault_progress(struct deko_shared_buf *buf,
 
 static int deko_run_launch_iteration(struct svsm_call *call,
 				     const struct pt_regs *regs,
-				     u32 launch_type,
+				     u32 launch_type, u32 launch_flags,
 				     struct deko_migration_state *migration,
 				     bool *adopting, unsigned int *launch_cpu)
 {
 	struct deko_launch_app_call_args args = {
 		.regs = regs,
 		.launch_type = launch_type,
+		.launch_flags = launch_flags,
 	};
 	unsigned int current_cpu;
 	int ret;
@@ -7141,8 +7518,8 @@ static int deko_run_launch_iteration(struct svsm_call *call,
 
 	args.migration_version = generation;
 	ret = deko_svsm_call_locked(call, deko_prepare_launch_app_call, &args);
-	/* A bounded monitor Busy: the proxy loop reschedules and retries. */
-	if (ret == -EAGAIN)
+	/* Pending siginfo stays staged on both retryable launch refusals. */
+	if (ret == -EAGAIN || ret == -EINPROGRESS)
 		return ret;
 	/* VMPL0 queued a handed-over signal before it kicked the thread. */
 	if (ret == 0)
@@ -7283,7 +7660,7 @@ static int deko_handle_vmpl1_exit_reason(struct svsm_call *call,
 			smp_wmb();
 			deko_syscall_ring_wake_poller(poller);
 		}
-		call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
+		call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2);
 	}
 
 	return 0;
@@ -7314,6 +7691,10 @@ void deko_proxy_loop(struct callback_head *work)
 	unsigned long long iteration = 0;
 	u64 busy_started_ns = 0;
 	unsigned long busy_attempts = 0;
+	u64 turn_sequence = 0;
+	u32 launch_flags;
+	struct mm_struct *binding_mm = current->mm;
+	bool sibling_refused = false;
 	u64 launch_identity = ((u64)(u32)current->tgid << 32) |
 			      (u32)current->pid;
 	struct deko_shared_buf *buf = NULL;
@@ -7348,6 +7729,7 @@ void deko_proxy_loop(struct callback_head *work)
 		return;
 	}
 
+	mmgrab(binding_mm);
 	/*
 	 * task_work_run() detached this batch and saved work->next.  From here
 	 * every path exits the task rather than returning to that executor, so
@@ -7471,7 +7853,7 @@ void deko_proxy_loop(struct callback_head *work)
 		READ_ONCE(deko_ring_poll) ? 1 : 0,
 		(unsigned long long)launch_identity);
 
-	call.rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
+	call.rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2);
 	/* Shared buffer between VMPL1 and VMPL2. */
 	call.rcx = (u64)buf;
 	call.rdx = launch_identity;
@@ -7484,6 +7866,7 @@ void deko_proxy_loop(struct callback_head *work)
 	/* Application main loop. */
 	for (;;) {
 		bool start_poller_after_service = false;
+		bool drain, timer;
 
 		iteration++;
 		if (fatal_signal_pending(current)) {
@@ -7492,11 +7875,21 @@ void deko_proxy_loop(struct callback_head *work)
 				current->pid, current->tgid, current->comm);
 			goto err_loop;
 		}
+		errno = deko_turn_enter(binding_mm, sibling_refused, &turn_sequence,
+					&launch_flags);
+		sibling_refused = false;
+		if (unlikely(errno < 0))
+			goto err_loop;
+		if (fatal_signal_pending(current)) {
+			errno = -EINTR;
+			goto err_loop;
+		}
 		deko_dequeue_signal_for_engine();
 
 		migrate_disable();
 		iteration_cpu_pinned = true;
 
+		call.rax_out = 0;
 		errno = deko_check_and_handle_migration(&call, &migration,
 							&checkpoint);
 		if (errno == -EAGAIN) {
@@ -7522,14 +7915,23 @@ void deko_proxy_loop(struct callback_head *work)
 			goto err_loop;
 		}
 
+		deko_turn_begin_call(binding_mm);
 		errno = deko_run_launch_iteration(
-			&call, regs, dw->launch_type, &migration, &adopting,
+			&call, regs, dw->launch_type, launch_flags, &migration, &adopting,
 			&launch_cpu);
 		if (iteration <= 3)
 			pr_debug("Deko proxy launch iteration returned pid=%d tgid=%d iter=%llu err=%d rax_out=0x%llx rcx_out=0x%llx launch_cpu=%u adopting=%d\n",
 				current->pid, current->tgid, iteration,
 				errno, call.rax_out, call.rcx_out,
 				launch_cpu, adopting ? 1 : 0);
+		if (errno == -EINPROGRESS) {
+			migrate_enable();
+			iteration_cpu_pinned = false;
+			busy_started_ns = 0;
+			busy_attempts = 0;
+			sibling_refused = true;
+			continue;
+		}
 		if (errno == -EAGAIN) {
 			migrate_enable();
 			iteration_cpu_pinned = false;
@@ -7575,6 +7977,11 @@ void deko_proxy_loop(struct callback_head *work)
 			goto err_loop;
 		}
 
+		drain = (launch_flags & DEKO_LAUNCH_TRACK_TURN) &&
+			(call.r9_out & DEKO_LAUNCH_OWNER_MUST_DRAIN);
+		timer = call.rax_out == DEKO_TIMER_SERVICE;
+		deko_turn_round(binding_mm, drain, timer);
+
 		if (!poller && call.rax_out == DEKO_SERVICE_APP_ENTER_OK)
 			start_poller_after_service =
 				deko_syscall_ring_needs_poller(buf);
@@ -7603,12 +8010,23 @@ void deko_proxy_loop(struct callback_head *work)
 				deko_syscall_ring_wake_poller(poller);
 			}
 		}
-		if (!errno && !normal_exit && call.rax_out == DEKO_TIMER_SERVICE &&
-		    READ_ONCE(current->thread.deko_aspace_pending_op))
+		if (!errno && !normal_exit && timer &&
+		    READ_ONCE(current->thread.deko_aspace_pending_op)) {
 			errno = deko_process_pending_aspace_op();
+			if (!errno)
+				deko_turn_service_progress(binding_mm);
+		}
 
 		if (unlikely(errno < 0) || normal_exit)
 			goto err_loop;
+		if (unlikely(current->mm != binding_mm)) {
+			errno = -EPROTO;
+			goto err_loop;
+		}
+		if (drain && !timer)
+			deko_turn_service_progress(binding_mm);
+		if (timer && !drain)
+			deko_turn_finish(binding_mm, false, true);
 		/*
 		 * A protected task can stay in this loop for its whole lifetime
 		 * (every forwarded call, fault and completion returns here).
@@ -7630,6 +8048,7 @@ void deko_proxy_loop(struct callback_head *work)
 err_loop:
 	if (iteration_cpu_pinned)
 		migrate_enable();
+	deko_turn_cancel_selection(binding_mm);
 	deko_cleanup_data_alias_canary();
 
 	if (normal_exit)
@@ -7660,7 +8079,7 @@ err_alias:
 	 * this point from a syscall window that already unlocked the tree.
 	 */
 	if (!normal_exit) {
-		exit_lifecycle_handler(current->mm, errno);
+		exit_lifecycle_handler(binding_mm, errno);
 		exit_reported = true;
 	}
 
@@ -7694,11 +8113,14 @@ err_pin:
 	 * the latter case, we should kill the process with the appropriate error code.
 	 *
 	 */
+	if (!normal_exit && !exit_reported)
+		exit_lifecycle_handler(binding_mm, errno);
+	if (!current->is_monitored || !deko_exit_report)
+		deko_turn_finish(binding_mm, true, !current->is_monitored);
+	mmdrop(binding_mm);
+
 	if (normal_exit)
 		do_exit((exit_code & 0xff) << 8);
-
-	if (!exit_reported)
-		exit_lifecycle_handler(current->mm, errno);
 	/*
 	 * p20 (S3): only a thread retired by its context's warm reset
 	 * (SVSM_ERR_DEKO_RETIRED), or one already taken down by a group exit or

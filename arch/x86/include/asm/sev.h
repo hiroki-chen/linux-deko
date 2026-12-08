@@ -234,8 +234,25 @@ struct deko_launch_app_req {
 	u32 sig_code;
 	u32 sig_pid;
 	u32 sig_uid;
-	u32 sig_reserved;
+	u32 launch_flags;
 } __attribute__((aligned(8)));
+
+static_assert(sizeof(struct deko_launch_app_req) == 216);
+static_assert(__alignof__(struct deko_launch_app_req) == 8);
+static_assert(offsetof(struct deko_launch_app_req, regs) == 0);
+static_assert(offsetof(struct deko_launch_app_req, launch_type) == 168);
+static_assert(offsetof(struct deko_launch_app_req, sig_signo) == 172);
+static_assert(offsetof(struct deko_launch_app_req, fs_base) == 176);
+static_assert(offsetof(struct deko_launch_app_req, user_gs_base) == 184);
+static_assert(offsetof(struct deko_launch_app_req, kernel_gs_base) == 192);
+static_assert(offsetof(struct deko_launch_app_req, sig_code) == 200);
+static_assert(offsetof(struct deko_launch_app_req, sig_pid) == 204);
+static_assert(offsetof(struct deko_launch_app_req, sig_uid) == 208);
+static_assert(offsetof(struct deko_launch_app_req, launch_flags) == 212);
+
+#define DEKO_LAUNCH_YIELD_AFTER_DRAIN BIT(0)
+#define DEKO_LAUNCH_TRACK_TURN BIT(1)
+#define DEKO_LAUNCH_OWNER_MUST_DRAIN BIT(0)
 
 struct deko_protocol_negotiate_req {
 	u16 version;
@@ -730,6 +747,7 @@ struct svsm_ca {
 #define SVSM_ERR_INVALID_REQUEST 0x80000006
 #define SVSM_ERR_BUSY 0x80000007
 #define SVSM_ERR_PERMISSION_DENIED 0x80000008
+#define SVSM_ERR_DEKO_SIBLING_BUSY 0x8000000b
 #define SVSM_ERR_VCPU_IN_USE 0x80001003
 #define SVSM_PVALIDATE_FAIL_SIZEMISMATCH 0x80001006
 
@@ -834,6 +852,9 @@ int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
 			   u64 started_ns);
 extern int svsm_perform_msr_protocol(struct svsm_call *call);
 extern void deko_proxy_loop(struct callback_head *work);
+struct deko_turn_queue;
+struct deko_turn_queue *deko_turn_prepare_clone(u64 clone_flags);
+void deko_turn_publish_clone(struct deko_turn_queue *queue);
 extern phys_addr_t get_anything_pa(void *vaddr);
 
 #define SVSM_CORE_CALL(x) ((0ULL << 32) | (x))
@@ -856,7 +877,6 @@ extern phys_addr_t get_anything_pa(void *vaddr);
 #define SVSM_EXTEND_TRAMPOLINE_SETUP 0
 #define SVSM_EXTEND_SYSCALL_ANALYSIS 1
 #define SVSM_EXTEND_REPORT_APP 2
-#define SVSM_EXTEND_LAUNCH_APP 3
 #define SVSM_EXTEND_MAP_IFC 4
 #define SVSM_EXTEND_TASK_MIGRATE 5
 #define SVSM_EXTEND_LOAD_POLICY 8
@@ -873,6 +893,7 @@ extern phys_addr_t get_anything_pa(void *vaddr);
  * chunk (never reuse it), RDX = usable donated regions, R8 = still low.
  */
 #define SVSM_EXTEND_HEAP_DONATE 19
+#define SVSM_EXTEND_LAUNCH_APP_V2 20
 /*
  * VMPL0 sets this byte of the calling area (svsm_ca.rsvd1[1], offset 3) on
  * every serviced call while it wants another heap chunk.

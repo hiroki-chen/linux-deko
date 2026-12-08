@@ -79,6 +79,9 @@ int svsm_process_result_codes(struct svsm_call *call)
 	case SVSM_ERR_INCOMPLETE:
 	case SVSM_ERR_BUSY:
 		return -EAGAIN;
+	case SVSM_ERR_DEKO_SIBLING_BUSY:
+		return call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP_V2) ?
+			-EINPROGRESS : -EINVAL;
 	case SVSM_ERR_UNSUPPORTED_PROTOCOL:
 	case SVSM_ERR_UNSUPPORTED_CALL:
 		return -ENOSYS;

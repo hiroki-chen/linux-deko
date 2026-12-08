@@ -16,6 +16,11 @@
 
 extern atomic64_t last_mm_ctx_id;
 
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+void deko_turn_stop(struct deko_turn_queue *queue);
+void deko_turn_destroy(struct deko_turn_queue *queue);
+#endif
+
 #ifdef CONFIG_PERF_EVENTS
 DECLARE_STATIC_KEY_FALSE(rdpmc_never_available_key);
 DECLARE_STATIC_KEY_FALSE(rdpmc_always_available_key);
@@ -153,6 +158,9 @@ static inline int init_new_context(struct task_struct *tsk,
 				   struct mm_struct *mm)
 {
 	mutex_init(&mm->context.lock);
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+	mm->context.deko_turns = NULL;
+#endif
 
 	mm->context.ctx_id = atomic64_inc_return(&last_mm_ctx_id);
 	atomic64_set(&mm->context.tlb_gen, 0);
@@ -176,6 +184,9 @@ static inline int init_new_context(struct task_struct *tsk,
 #define destroy_context destroy_context
 static inline void destroy_context(struct mm_struct *mm)
 {
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+	deko_turn_destroy(mm->context.deko_turns);
+#endif
 	destroy_context_ldt(mm);
 	mm_free_global_asid(mm);
 }
@@ -230,6 +241,9 @@ static inline int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
 
 static inline void arch_exit_mmap(struct mm_struct *mm)
 {
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+	deko_turn_stop(mm->context.deko_turns);
+#endif
 	paravirt_arch_exit_mmap(mm);
 	ldt_arch_exit_mmap(mm);
 }
