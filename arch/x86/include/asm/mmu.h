@@ -56,9 +56,6 @@ typedef struct {
 	u64 untag_mask;
 #endif
 
-#ifdef CONFIG_AMD_MEM_ENCRYPT
-	struct deko_turn_queue *deko_turns;
-#endif
 	struct mutex lock;
 	void __user *vdso;			/* vdso base address */
 	const struct vdso_image *vdso_image;	/* vdso image in use */

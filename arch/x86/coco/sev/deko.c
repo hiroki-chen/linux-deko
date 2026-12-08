@@ -21,6 +21,7 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/futex.h>
+#include <linux/rcupdate.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
@@ -194,6 +195,9 @@ enum deko_turn_state {
 };
 
 struct deko_turn_queue {
+	struct hlist_node mm_node;
+	struct rcu_head rcu;
+	struct mm_struct *mm;
 	spinlock_t lock;
 	struct list_head waiters;
 	struct timer_list stall_timer;
@@ -203,6 +207,10 @@ struct deko_turn_queue {
 	u64 progress_ns;
 	bool stalled;
 };
+
+/* Only publication and removal take this lock, without the queue lock. */
+static DEFINE_SPINLOCK(deko_turn_table_lock);
+static DEFINE_HASHTABLE(deko_turn_table, 8);
 
 struct deko_turn_waiter {
 	struct list_head link;
@@ -226,7 +234,22 @@ early_param("deko_sibling_stall_timeout_ms", deko_sibling_stall_timeout_setup);
 
 static struct deko_turn_queue *deko_turns(struct mm_struct *mm)
 {
-	return smp_load_acquire(&mm->context.deko_turns);
+	struct deko_turn_queue *queue;
+
+	/*
+	 * RCU protects traversal past entries for other mms. The caller's
+	 * live mm reference keeps a matching queue installed after lookup.
+	 */
+	rcu_read_lock();
+	hash_for_each_possible_rcu(deko_turn_table, queue, mm_node,
+				   (unsigned long)mm) {
+		if (queue->mm == mm) {
+			rcu_read_unlock();
+			return queue;
+		}
+	}
+	rcu_read_unlock();
+	return NULL;
 }
 
 /* One timer for the group, regardless of backlog length. Only the
@@ -265,15 +288,27 @@ static void deko_turn_stall_timer(struct timer_list *timer)
 	wake_up_q(&wake);
 }
 
-void deko_turn_stop(struct deko_turn_queue *queue)
+void deko_turn_stop(struct mm_struct *mm)
 {
+	struct deko_turn_queue *queue = deko_turns(mm);
+
 	if (queue)
 		timer_shutdown_sync(&queue->stall_timer);
 }
 
-void deko_turn_destroy(struct deko_turn_queue *queue)
+void deko_turn_destroy(struct mm_struct *mm)
 {
-	kfree(queue);
+	struct deko_turn_queue *queue = deko_turns(mm);
+	unsigned long flags;
+
+	if (!queue)
+		return;
+
+	/* exit_mmap() has shut down the timer, and no mm users remain. */
+	spin_lock_irqsave(&deko_turn_table_lock, flags);
+	hash_del_rcu(&queue->mm_node);
+	spin_unlock_irqrestore(&deko_turn_table_lock, flags);
+	kfree_rcu(queue, rcu);
 }
 
 struct deko_turn_queue *deko_turn_prepare_clone(u64 clone_flags)
@@ -298,18 +333,29 @@ struct deko_turn_queue *deko_turn_prepare_clone(u64 clone_flags)
 void deko_turn_publish_clone(struct deko_turn_queue *queue)
 {
 	struct mm_struct *mm = current->mm;
+	unsigned long flags;
 
 	if (!queue)
 		return;
 
+	spin_lock_irqsave(&deko_turn_table_lock, flags);
+	if (deko_turns(mm)) {
+		spin_unlock_irqrestore(&deko_turn_table_lock, flags);
+		kfree(queue);
+		return;
+	}
+
 	/* The first CLONE_THREAD is serviced in the creator's open window. */
 	timer_setup(&queue->stall_timer, deko_turn_stall_timer, 0);
+	queue->mm = mm;
 	queue->owner = current;
 	queue->state = DEKO_TURN_DRAIN;
 	queue->progress_ns = ktime_get_ns();
+	hash_add_rcu(deko_turn_table, &queue->mm_node, (unsigned long)mm);
+	spin_unlock_irqrestore(&deko_turn_table_lock, flags);
+
 	trace_deko_turn_drain_open(mm->context.ctx_id, current->pid,
 				   current->pid, 0, 0);
-	smp_store_release(&mm->context.deko_turns, queue);
 }
 
 static void deko_turn_grant(struct mm_struct *mm, struct deko_turn_queue *queue,
