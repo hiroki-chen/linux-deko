@@ -21,6 +21,7 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/futex.h>
+#include <linux/hrtimer.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/mm.h>
@@ -205,6 +206,7 @@ struct deko_turn_queue {
 	enum deko_turn_state state;
 	u64 sequence;
 	u64 progress_ns;
+	unsigned int checkpoint_retries;
 	bool stalled;
 };
 
@@ -383,7 +385,7 @@ static void deko_turn_grant(struct mm_struct *mm, struct deko_turn_queue *queue,
 }
 
 static int deko_turn_enter(struct mm_struct *mm, bool refused, u64 *sequence,
-			   u32 *flags)
+			   u32 *flags, ktime_t deadline)
 {
 	struct deko_turn_queue *queue = deko_turns(mm);
 	struct deko_turn_waiter waiter = {
@@ -411,7 +413,8 @@ static int deko_turn_enter(struct mm_struct *mm, bool refused, u64 *sequence,
 	if (queue->owner != current) {
 		bool first = list_empty(&queue->waiters);
 
-		if (first)
+		/* Lifecycle retries share the watchdog started by the real round. */
+		if (first && !deadline && !queue->checkpoint_retries)
 			queue->progress_ns = ktime_get_ns();
 		if (refused)
 			list_add(&waiter.link, &queue->waiters);
@@ -421,8 +424,6 @@ static int deko_turn_enter(struct mm_struct *mm, bool refused, u64 *sequence,
 					queue->owner ? queue->owner->pid : 0,
 					queue->sequence, 0);
 		deko_turn_grant(mm, queue, &wake);
-		if (first && queue->owner != current && !queue->stalled)
-			deko_turn_arm_stall(queue, budget_ns);
 	}
 
 	while (queue->owner != current) {
@@ -430,6 +431,10 @@ static int deko_turn_enter(struct mm_struct *mm, bool refused, u64 *sequence,
 
 		if (fatal_signal_pending(current)) {
 			ret = -EINTR;
+			break;
+		}
+		if (deadline && ktime_get_mono_fast_ns() >= deadline) {
+			ret = -ETIMEDOUT;
 			break;
 		}
 		if (queue->stalled) {
@@ -458,7 +463,10 @@ static int deko_turn_enter(struct mm_struct *mm, bool refused, u64 *sequence,
 		spin_unlock_bh(&queue->lock);
 		wake_up_q(&wake);
 		wake_q_init(&wake);
-		schedule();
+		if (deadline)
+			schedule_hrtimeout(&deadline, HRTIMER_MODE_ABS);
+		else
+			schedule();
 		spin_lock_bh(&queue->lock);
 	}
 
@@ -532,8 +540,51 @@ static void deko_turn_round(struct mm_struct *mm, bool drain, bool timer)
 	wake_up_q(&wake);
 }
 
-/* End a timer turn, or publish an acknowledged exit after alias cleanup. */
-static void deko_turn_finish(struct mm_struct *mm, bool exiting, bool settled)
+/* Publish the real timer return once. Later releases only pass the turn. */
+static void deko_turn_end_timer(struct mm_struct *mm, bool publish)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+	DEFINE_WAKE_Q(wake);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	if (queue->owner == current) {
+		if (publish && queue->state == DEKO_TURN_DRAIN)
+			trace_deko_turn_drain_finish(mm->context.ctx_id, current->pid,
+						     current->pid, queue->sequence, 0);
+		if (publish)
+			queue->sequence++;
+		queue->owner = NULL;
+		deko_turn_grant(mm, queue, &wake);
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+}
+
+/*
+ * A partially promoted checkpoint blocks VMPL1 admission. A sibling's
+ * plain Busy must let the checkpoint owner re-enter and finish the commit.
+ */
+static void deko_turn_checkpoint_launch_busy(struct mm_struct *mm)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+	DEFINE_WAKE_Q(wake);
+
+	if (!queue)
+		return;
+	spin_lock_bh(&queue->lock);
+	if (queue->checkpoint_retries && queue->owner == current &&
+	    queue->state != DEKO_TURN_DRAIN) {
+		queue->owner = NULL;
+		deko_turn_grant(mm, queue, &wake);
+	}
+	spin_unlock_bh(&queue->lock);
+	wake_up_q(&wake);
+}
+
+/* Publish an acknowledged exit after alias cleanup. */
+static void deko_turn_finish(struct mm_struct *mm, bool settled)
 {
 	struct deko_turn_queue *queue = mm ? deko_turns(mm) : NULL;
 	DEFINE_WAKE_Q(wake);
@@ -558,8 +609,7 @@ static void deko_turn_finish(struct mm_struct *mm, bool exiting, bool settled)
 	}
 	if (settled) {
 		queue->sequence++;
-		if (exiting)
-			queue->progress_ns = ktime_get_ns();
+		queue->progress_ns = ktime_get_ns();
 		deko_turn_grant(mm, queue, &wake);
 	}
 	spin_unlock_bh(&queue->lock);
@@ -1522,9 +1572,63 @@ static int deko_prepare_aspace_call(struct svsm_call *call,
 	return 0;
 }
 
+static int deko_retry_timer_aspace_op(struct mm_struct *mm,
+				     struct svsm_call *call,
+				     struct deko_aspace_call_args *args,
+				     bool *publish_timer)
+{
+	struct deko_turn_queue *queue = deko_turns(mm);
+	u64 started_ns = ktime_get_mono_fast_ns();
+	ktime_t deadline = started_ns + SVSM_DEKO_SERVICE_BUSY_TIMEOUT_NS;
+	unsigned long attempts = 0;
+	u64 sequence = 0;
+	u32 flags;
+	int ret;
+
+	for (;;) {
+		/* Preparation can fail before the protocol writes the result. */
+		call->rax_out = 0;
+		ret = deko_svsm_call_once(call, deko_prepare_aspace_call, args);
+		if (!svsm_deko_call_busy(ret, call))
+			break;
+
+		if (!attempts && args->op == DEKO_ASPACE_OP_CREATE_CHECKPOINT) {
+			spin_lock_bh(&queue->lock);
+			queue->checkpoint_retries++;
+			spin_unlock_bh(&queue->lock);
+		}
+		deko_turn_end_timer(mm, *publish_timer);
+		*publish_timer = false;
+
+		ret = svsm_deko_busy_backoff(call, ++attempts, started_ns);
+		if (ret)
+			break;
+		ret = deko_turn_enter(mm, false, &sequence, &flags, deadline);
+		if (ret)
+			break;
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		/* The grant may have raced with expiry of the timer. */
+		if (ktime_get_mono_fast_ns() >= deadline) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+	}
+
+	if (attempts && args->op == DEKO_ASPACE_OP_CREATE_CHECKPOINT) {
+		spin_lock_bh(&queue->lock);
+		queue->checkpoint_retries--;
+		spin_unlock_bh(&queue->lock);
+	}
+	return ret;
+}
+
 static int deko_run_aspace_op(u16 op, u64 base_generation,
-                              u64 *generation, u64 *scrubbed_bytes,
-                              u64 *restored_fs_base, u64 *restored_gs_base)
+			      u64 *generation, u64 *scrubbed_bytes,
+			      u64 *restored_fs_base, u64 *restored_gs_base,
+			      struct mm_struct *yield_mm, bool *publish_timer)
 {
 	struct deko_aspace_call_args args = {
 		.op = op,
@@ -1533,28 +1637,32 @@ static int deko_run_aspace_op(u16 op, u64 base_generation,
 	struct svsm_call call = { 0 };
 	int ret;
 
-	ret = deko_svsm_call_locked(&call, deko_prepare_aspace_call, &args);
+	if (yield_mm)
+		ret = deko_retry_timer_aspace_op(yield_mm, &call, &args, publish_timer);
+	else
+		ret = deko_svsm_call_locked(&call, deko_prepare_aspace_call, &args);
 	if (ret < 0)
 		return ret;
 	if (!call.rdx_out)
 		return -EIO;
 
-    *generation = call.rdx_out;
-    *scrubbed_bytes = call.r8_out;
-    if (restored_fs_base)
-        *restored_fs_base = call.rcx_out;
-    if (restored_gs_base)
-        *restored_gs_base = call.r9_out;
-    return 0;
+	*generation = call.rdx_out;
+	*scrubbed_bytes = call.r8_out;
+	if (restored_fs_base)
+		*restored_fs_base = call.rcx_out;
+	if (restored_gs_base)
+		*restored_gs_base = call.r9_out;
+	return 0;
 }
 
-static int deko_process_pending_aspace_op(void)
+static int deko_process_pending_aspace_op(struct mm_struct *yield_mm,
+					 bool *publish_timer)
 {
 	u16 pending = READ_ONCE(current->thread.deko_aspace_pending_op);
-    u64 generation = READ_ONCE(current->thread.deko_invocation_generation);
-    u64 scrubbed_bytes = 0;
-    u64 restored_fs_base = 0;
-    u64 restored_gs_base = 0;
+	u64 generation = READ_ONCE(current->thread.deko_invocation_generation);
+	u64 scrubbed_bytes = 0;
+	u64 restored_fs_base = 0;
+	u64 restored_gs_base = 0;
 	u64 started_ns;
 	int ret;
 
@@ -1563,8 +1671,9 @@ static int deko_process_pending_aspace_op(void)
 
 	switch (pending) {
 	case DEKO_ASPACE_OP_CREATE_CHECKPOINT:
-        ret = deko_run_aspace_op(pending, 0, &generation,
-                                 &scrubbed_bytes, NULL, NULL);
+		ret = deko_run_aspace_op(pending, 0, &generation,
+				 &scrubbed_bytes, NULL, NULL, yield_mm,
+				 publish_timer);
 		if (ret < 0)
 			return ret;
 		started_ns = READ_ONCE(current->thread.deko_lifecycle_started_ns);
@@ -1578,8 +1687,9 @@ static int deko_process_pending_aspace_op(void)
 	case DEKO_ASPACE_OP_FORK_VERSION:
 		generation = READ_ONCE(current->thread.deko_invocation_generation);
 		started_ns = ktime_get_ns();
-        ret = deko_run_aspace_op(DEKO_ASPACE_OP_FORK_VERSION, generation,
-                                 &generation, &scrubbed_bytes, NULL, NULL);
+		ret = deko_run_aspace_op(DEKO_ASPACE_OP_FORK_VERSION, generation,
+				 &generation, &scrubbed_bytes, NULL, NULL,
+				 NULL, NULL);
 		if (ret < 0)
 			return ret;
 		WRITE_ONCE(current->thread.deko_last_derive_ns,
@@ -1589,8 +1699,9 @@ static int deko_process_pending_aspace_op(void)
 		WRITE_ONCE(current->thread.deko_aspace_pending_op, 0);
 		break;
 	case DEKO_ASPACE_OP_REWIND:
-        ret = deko_run_aspace_op(pending, generation, &generation,
-                                 &scrubbed_bytes, NULL, NULL);
+		ret = deko_run_aspace_op(pending, generation, &generation,
+				 &scrubbed_bytes, NULL, NULL, yield_mm,
+				 publish_timer);
 		if (ret < 0)
 			return ret;
 		WRITE_ONCE(current->thread.deko_aspace_pending_op,
@@ -1598,11 +1709,12 @@ static int deko_process_pending_aspace_op(void)
 		fallthrough;
 	case DEKO_ASPACE_OP_ROLLBACK:
 		generation = READ_ONCE(current->thread.deko_invocation_generation);
-        ret = deko_run_aspace_op(DEKO_ASPACE_OP_ROLLBACK, generation,
-                                 &generation, &scrubbed_bytes,
-                                 &restored_fs_base, &restored_gs_base);
-        if (ret < 0)
-            return ret;
+		ret = deko_run_aspace_op(DEKO_ASPACE_OP_ROLLBACK, generation,
+				 &generation, &scrubbed_bytes,
+				 &restored_fs_base, &restored_gs_base,
+				 NULL, NULL);
+		if (ret < 0)
+			return ret;
         /*
          * VMPL0 has already restored the authoritative VMSA image.  Keep the
          * cooperative Linux task mirror in step so a later launch or
@@ -4161,7 +4273,7 @@ void deko_task_exit(void)
 		/* The last report this task makes: keep its mm out of Linux's hands. */
 		deko_retain_unacked_mm(current->mm);
 	}
-	deko_turn_finish(current->mm, true, ret == 0);
+	deko_turn_finish(current->mm, ret == 0);
 }
 EXPORT_SYMBOL_GPL(deko_task_exit);
 
@@ -7912,7 +8024,7 @@ void deko_proxy_loop(struct callback_head *work)
 	/* Application main loop. */
 	for (;;) {
 		bool start_poller_after_service = false;
-		bool drain, timer;
+		bool drain, timer, publish_timer;
 
 		iteration++;
 		if (fatal_signal_pending(current)) {
@@ -7922,7 +8034,7 @@ void deko_proxy_loop(struct callback_head *work)
 			goto err_loop;
 		}
 		errno = deko_turn_enter(binding_mm, sibling_refused, &turn_sequence,
-					&launch_flags);
+					&launch_flags, 0);
 		sibling_refused = false;
 		if (unlikely(errno < 0))
 			goto err_loop;
@@ -7981,6 +8093,8 @@ void deko_proxy_loop(struct callback_head *work)
 		if (errno == -EAGAIN) {
 			migrate_enable();
 			iteration_cpu_pinned = false;
+			if (svsm_deko_call_busy(errno, &call))
+				deko_turn_checkpoint_launch_busy(binding_mm);
 			if (!busy_started_ns)
 				busy_started_ns = ktime_get_mono_fast_ns();
 			errno = svsm_deko_busy_backoff(&call, ++busy_attempts,
@@ -8026,6 +8140,7 @@ void deko_proxy_loop(struct callback_head *work)
 		drain = (launch_flags & DEKO_LAUNCH_TRACK_TURN) &&
 			(call.r9_out & DEKO_LAUNCH_OWNER_MUST_DRAIN);
 		timer = call.rax_out == DEKO_TIMER_SERVICE;
+		publish_timer = timer && !drain;
 		deko_turn_round(binding_mm, drain, timer);
 
 		if (!poller && call.rax_out == DEKO_SERVICE_APP_ENTER_OK)
@@ -8058,7 +8173,11 @@ void deko_proxy_loop(struct callback_head *work)
 		}
 		if (!errno && !normal_exit && timer &&
 		    READ_ONCE(current->thread.deko_aspace_pending_op)) {
-			errno = deko_process_pending_aspace_op();
+			struct mm_struct *yield_mm = NULL;
+
+			if (!drain && (launch_flags & DEKO_LAUNCH_TRACK_TURN))
+				yield_mm = binding_mm;
+			errno = deko_process_pending_aspace_op(yield_mm, &publish_timer);
 			if (!errno)
 				deko_turn_service_progress(binding_mm);
 		}
@@ -8072,7 +8191,7 @@ void deko_proxy_loop(struct callback_head *work)
 		if (drain && !timer)
 			deko_turn_service_progress(binding_mm);
 		if (timer && !drain)
-			deko_turn_finish(binding_mm, false, true);
+			deko_turn_end_timer(binding_mm, publish_timer);
 		/*
 		 * A protected task can stay in this loop for its whole lifetime
 		 * (every forwarded call, fault and completion returns here).
@@ -8162,7 +8281,7 @@ err_pin:
 	if (!normal_exit && !exit_reported)
 		exit_lifecycle_handler(binding_mm, errno);
 	if (!current->is_monitored || !deko_exit_report)
-		deko_turn_finish(binding_mm, true, !current->is_monitored);
+		deko_turn_finish(binding_mm, !current->is_monitored);
 	mmdrop(binding_mm);
 
 	if (normal_exit)
