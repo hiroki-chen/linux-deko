@@ -133,6 +133,43 @@ TRACE_EVENT(deko_ring_epoll_probe,
 		      __entry->original_timeout, __entry->probe_timeout,
 		      __entry->result, __entry->status, __entry->elapsed_ns));
 
+DECLARE_EVENT_CLASS(deko_turn,
+	TP_PROTO(u64 mm_id, pid_t pid, pid_t owner, u64 sequence, u64 elapsed_ns),
+	TP_ARGS(mm_id, pid, owner, sequence, elapsed_ns),
+	TP_STRUCT__entry(
+		__field(u64, mm_id)
+		__field(pid_t, pid)
+		__field(pid_t, owner)
+		__field(u64, sequence)
+		__field(u64, elapsed_ns)
+	),
+	TP_fast_assign(
+		__entry->mm_id = mm_id;
+		__entry->pid = pid;
+		__entry->owner = owner;
+		__entry->sequence = sequence;
+		__entry->elapsed_ns = elapsed_ns;
+	),
+	TP_printk("mm_id=%llu pid=%d owner=%d sequence=%llu elapsed_ns=%llu",
+		  __entry->mm_id, __entry->pid, __entry->owner,
+		  __entry->sequence, __entry->elapsed_ns)
+);
+
+#define DEKO_TURN_EVENT(name) \
+	DEFINE_EVENT(deko_turn, deko_turn_##name, \
+		TP_PROTO(u64 mm_id, pid_t pid, pid_t owner, u64 sequence, u64 elapsed_ns), \
+		TP_ARGS(mm_id, pid, owner, sequence, elapsed_ns))
+
+DEKO_TURN_EVENT(grant);
+DEKO_TURN_EVENT(enqueue);
+DEKO_TURN_EVENT(park);
+DEKO_TURN_EVENT(cancel);
+DEKO_TURN_EVENT(drain_open);
+DEKO_TURN_EVENT(drain_finish);
+DEKO_TURN_EVENT(stall);
+
+#undef DEKO_TURN_EVENT
+
 #endif
 
 #include <trace/define_trace.h>

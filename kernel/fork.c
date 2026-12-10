@@ -2618,6 +2618,9 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 	struct task_struct *p;
 	int trace = 0;
 	pid_t nr;
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+	struct deko_turn_queue *deko_turns;
+#endif
 
 	/*
 	 * For legacy clone() calls, CLONE_PIDFD uses the parent_tid argument
@@ -2651,11 +2654,20 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 			trace = 0;
 	}
 
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+	deko_turns = deko_turn_prepare_clone(clone_flags);
+	if (IS_ERR(deko_turns))
+		return PTR_ERR(deko_turns);
+#endif
 	p = copy_process(NULL, trace, NUMA_NO_NODE, args);
 	add_latent_entropy();
 
-	if (IS_ERR(p))
+	if (IS_ERR(p)) {
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+		kfree(deko_turns);
+#endif
 		return PTR_ERR(p);
+	}
 
 	/*
 	 * Do this prior waking up the new thread - the thread pointer
@@ -2686,9 +2698,13 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 	{
 		int ret = deko_prepare_clone_child_before_wake(p);
 
-		if (unlikely(ret < 0))
+		if (unlikely(ret < 0)) {
+			kfree(deko_turns);
 			pr_warn("Deko failed to prepare clone child before wake: parent pid=%d child pid=%d ret=%d\n",
 				current->pid, nr, ret);
+		} else {
+			deko_turn_publish_clone(deko_turns);
+		}
 	}
 #endif
 
