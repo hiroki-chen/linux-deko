@@ -5434,7 +5434,32 @@ static int deko_syscall_ring_drain_common(struct deko_shared_buf *buf,
 		} else if (state == DEKO_SYSCALL_RING_ENTRY_DONE) {
 			ret = 0;
 		} else if (state == DEKO_SYSCALL_RING_ENTRY_EMPTY) {
-			break;
+			u32 live_tail;
+
+			if (from_poller)
+				break;
+
+			/* The monitor can clear DONE before the poller advances head. */
+			live_tail = smp_load_acquire(&ring->tail);
+			if (live_tail >= DEKO_RING_CAPACITY)
+				return -EINVAL;
+
+			/*
+			 * The monitor publishes READY before tail, so recheck
+			 * state after acquiring tail to rule out a stale EMPTY.
+			 */
+			state = smp_load_acquire(&entry->state);
+			if (state != DEKO_SYSCALL_RING_ENTRY_EMPTY)
+				continue;
+			if (head == live_tail)
+				break;
+
+			pr_info_ratelimited("Deko syscall ring owner skipped consumed slot pid=%d index=%u tail=%u\n",
+					    current->pid, head, live_tail);
+			head = deko_syscall_ring_advance_head(ring, head);
+			if (head >= DEKO_RING_CAPACITY)
+				return -EINVAL;
+			continue;
 		} else {
 			pr_err("Deko syscall ring entry invalid pid=%d index=%u state=%u head=%u tail=%u\n",
 			       current->pid, head, state, READ_ONCE(ring->head),
