@@ -5733,6 +5733,12 @@ static inline bool should_fault_around(struct vm_fault *vmf)
 
 	if (current->is_monitored && (vmf->vma->vm_flags & VM_EXEC))
 		return false;
+	/*
+	 * Deko admits a private copy of each faulted data page; neighbours
+	 * mapped around it would stay unadmitted page-cache pages.
+	 */
+	if (current->is_monitored && is_cow_mapping(vmf->vma->vm_flags))
+		return false;
 
 	/* A single page implies no faulting 'around' at all. */
 	return fault_around_pages > 1;

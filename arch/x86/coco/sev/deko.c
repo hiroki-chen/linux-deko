@@ -3569,6 +3569,32 @@ static int deko_pin_prefault_user_range(struct mm_struct *mm,
 	return 0;
 }
 
+static bool deko_vma_is_private_data_candidate(const struct vm_area_struct *vma);
+
+/*
+ * A read-only populate maps the zero page or a page-cache page without
+ * admission, and VMPL0 refuses such a read-only leaf in private data
+ * memory. Leave these pages to the demand-fault path, which admits a
+ * private copy.
+ */
+static bool deko_ro_populate_unadmittable(struct mm_struct *mm,
+					  unsigned long start, unsigned long end)
+{
+	struct vm_area_struct *vma;
+	VMA_ITERATOR(vmi, mm, start);
+	bool hit = false;
+
+	mmap_read_lock(mm);
+	for_each_vma_range(vmi, vma, end) {
+		if (deko_vma_is_private_data_candidate(vma)) {
+			hit = true;
+			break;
+		}
+	}
+	mmap_read_unlock(mm);
+	return hit;
+}
+
 static int eager_fault_user_range(struct mm_struct *mm,
 				  unsigned long start_addr,
 				  unsigned long length, unsigned long prot,
@@ -3595,6 +3621,10 @@ static int eager_fault_user_range(struct mm_struct *mm,
 	deko_clamp_file_tail_populate_range(mm, start_addr, &end_addr, prot,
 					    reason);
 	if (start_addr >= end_addr)
+		return 0;
+
+	if (!(prot & PROT_WRITE) && current->is_monitored &&
+	    deko_ro_populate_unadmittable(mm, start_addr, end_addr))
 		return 0;
 
 	trace_deko_eager_paging(reason, start_addr, length, prot);
