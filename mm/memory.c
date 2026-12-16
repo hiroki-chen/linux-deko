@@ -5561,6 +5561,10 @@ fallback:
 			file_end < folio_next_index(folio);
 	}
 
+	/* Deko admits one private page per fault (see should_fault_around). */
+	if (current->is_monitored && is_cow_mapping(vma->vm_flags))
+		needs_fallback = true;
+
 	if (pmd_none(*vmf->pmd)) {
 		if (!needs_fallback && folio_test_pmd_mappable(folio)) {
 			ret = do_set_pmd(vmf, folio, page);
@@ -5732,6 +5736,12 @@ static inline bool should_fault_around(struct vm_fault *vmf)
 		return false;
 
 	if (current->is_monitored && (vmf->vma->vm_flags & VM_EXEC))
+		return false;
+	/*
+	 * Deko admits a private copy of each faulted data page; neighbours
+	 * mapped around it would stay unadmitted page-cache pages.
+	 */
+	if (current->is_monitored && is_cow_mapping(vmf->vma->vm_flags))
 		return false;
 
 	/* A single page implies no faulting 'around' at all. */
