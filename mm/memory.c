@@ -5561,6 +5561,10 @@ fallback:
 			file_end < folio_next_index(folio);
 	}
 
+	/* Deko admits one private page per fault (see should_fault_around). */
+	if (current->is_monitored && is_cow_mapping(vma->vm_flags))
+		needs_fallback = true;
+
 	if (pmd_none(*vmf->pmd)) {
 		if (!needs_fallback && folio_test_pmd_mappable(folio)) {
 			ret = do_set_pmd(vmf, folio, page);
